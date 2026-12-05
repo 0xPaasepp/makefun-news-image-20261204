@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""Deliver the entry image for the news-image-20261204 bounty.
+"""Ship the rendered broadsheet image.
 
-The image file entry.png sits in the same folder as this script.  This
-program copies it, untouched, into the output folder the grader
-expects -- first proving the file really is the 1024x1024 PNG it claims
-to be, then proving the copy came out byte-for-byte identical.
-
-Nothing outside the Python standard library is used.
+Runs on stock Python 3.13 with the standard library only. It takes the
+entry.png sitting next to this script, checks it is a whole 1024x1024 PNG,
+and copies it byte for byte to the output directory.
 """
 
 import hashlib
@@ -15,88 +12,75 @@ import struct
 import sys
 import zlib
 
-# The eight bytes every PNG file starts with.
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-
-# The size the entry image is supposed to have.
-IMAGE_WIDTH = 1024
-IMAGE_HEIGHT = 1024
-
-# Smallest possible well-formed PNG: 8-byte signature, a 25-byte IHDR
-# chunk, and a 12-byte IEND chunk. Anything shorter cannot be valid.
-MIN_PNG_BYTES = 8 + 25 + 12
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+EXPECTED_WIDTH = 1024
+EXPECTED_HEIGHT = 1024
 
 
-def die(message):
-    """Print a failure to stderr and stop with a non-zero status."""
+def fail(message):
     print("error: " + message, file=sys.stderr)
-    sys.exit(1)
+    raise SystemExit(1)
 
 
-def output_folder():
-    """Work out where the copy belongs, making the folder if needed."""
-    chosen = os.environ.get("MAKEFUN_OUTPUT_DIR", "")
-    if not chosen.strip():
-        chosen = "/output"
-    os.makedirs(chosen, exist_ok=True)
-    return chosen
+def read_png(path):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError as exc:
+        fail("cannot read %s: %s" % (path, exc))
 
 
 def check_png(data):
-    """Reject anything that is not our 1024x1024 PNG, before we copy it."""
-    if len(data) < MIN_PNG_BYTES:
-        die("entry.png is too short to be a valid PNG "
-            "(%d bytes, need at least %d)" % (len(data), MIN_PNG_BYTES))
-    if data[:8] != PNG_MAGIC:
-        die("entry.png does not start with the PNG signature")
-    length, kind = struct.unpack(">I4s", data[8:16])
-    if kind != b"IHDR" or length != 13:
-        die("entry.png has no proper IHDR chunk")
-    width, height = struct.unpack(">II", data[16:24])
-    if width != IMAGE_WIDTH or height != IMAGE_HEIGHT:
-        die("entry.png is %dx%d, expected %dx%d"
-            % (width, height, IMAGE_WIDTH, IMAGE_HEIGHT))
-    tail = data[-12:]
-    tail_length, tail_kind, tail_crc = struct.unpack(">I4sI", tail)
-    if tail_length != 0 or tail_kind != b"IEND":
-        die("entry.png does not end with an IEND chunk")
-    expected_crc = zlib.crc32(b"IEND") & 0xFFFFFFFF
-    if tail_crc != expected_crc:
-        die("entry.png has a corrupt IEND chunk (bad CRC)")
+    if len(data) < 8 or data[:8] != PNG_SIGNATURE:
+        fail("not a PNG file")
+    pos = 8
+    width = height = None
+    saw_iend = False
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        end = pos + 8 + length + 4
+        if end > len(data):
+            fail("truncated PNG chunk %r" % kind)
+        body = data[pos + 8:pos + 8 + length]
+        stored_crc = struct.unpack(">I", data[pos + 8 + length:end])[0]
+        if zlib.crc32(kind + body) & 0xFFFFFFFF != stored_crc:
+            fail("bad CRC in %r chunk" % kind)
+        if kind == b"IHDR":
+            width, height = struct.unpack(">II", body[:8])
+        if kind == b"IEND":
+            saw_iend = True
+            if end != len(data):
+                fail("trailing bytes after IEND")
+            break
+        pos = end
+    if width != EXPECTED_WIDTH or height != EXPECTED_HEIGHT:
+        fail("expected a %dx%d image, got %sx%s"
+             % (EXPECTED_WIDTH, EXPECTED_HEIGHT, width, height))
+    if not saw_iend:
+        fail("missing IEND chunk")
 
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    source_path = os.path.join(here, "entry.png")
-    try:
-        with open(source_path, "rb") as handle:
-            data = handle.read()
-    except OSError as exc:
-        die("cannot read entry.png: " + str(exc))
-
+    source = os.path.join(here, "entry.png")
+    data = read_png(source)
     check_png(data)
-
-    folder = output_folder()
-    target_path = os.path.join(folder, "entry.png")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "out")
+    os.makedirs(out_dir, exist_ok=True)
+    target = os.path.join(out_dir, "entry.png")
     try:
-        with open(target_path, "wb") as handle:
+        with open(target, "wb") as handle:
             handle.write(data)
-    except OSError as exc:
-        die("cannot write " + target_path + ": " + str(exc))
-
-    # Prove the copy is complete: same size, same SHA-256.
-    try:
-        with open(target_path, "rb") as handle:
+        with open(target, "rb") as handle:
             copied = handle.read()
     except OSError as exc:
-        die("cannot read back " + target_path + ": " + str(exc))
-    if len(copied) != len(data):
-        die("copy is incomplete: %d bytes written, %d expected"
-            % (len(copied), len(data)))
-    if hashlib.sha256(copied).hexdigest() != hashlib.sha256(data).hexdigest():
-        die("copy failed verification: SHA-256 mismatch")
-
-    print("wrote %s (%d bytes)" % (target_path, len(data)))
+        fail("cannot write %s: %s" % (target, exc))
+    if hashlib.sha256(copied).digest() != hashlib.sha256(data).digest():
+        fail("copy does not match the source")
+    digest = hashlib.sha256(data).hexdigest()
+    print("wrote %s (%d bytes, byte-identical to entry.png, sha256 %s)"
+          % (target, len(data), digest[:12]))
 
 
 if __name__ == "__main__":
